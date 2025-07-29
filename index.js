@@ -33,7 +33,6 @@ const verifyFirebaseToken = async (req, res, next) => {
     req.user = decodedToken;
     next();
   } catch (error) {
-    console.log(error);
     return res.status(401).send({ message: "unauthorized access" });
   }
 };
@@ -96,22 +95,41 @@ async function run() {
       const result = await userColl.insertOne(userInfo);
       res.send({ message: "New user inserted", result });
     });
-    //users get api
+    //users manage get api
     app.get(
       "/users",
       verifyFirebaseToken,
       verifyTokenEmail,
       verifyAdmin,
       async (req, res) => {
-        const email = req.query.email;
-        const query = {};
-        if (email) {
-          query.email = { $regex: email, $options: "i" };
+        try {
+          const email = req.query.email;
+          const page = parseInt(req.query.page);
+          const limit = parseInt(req.query.limit);
+          const skip = (page - 1) * limit;
+
+          const query = {};
+          if (email) {
+            query.email = { $regex: email, $options: "i" };
+          }
+          const totalUsers = await userColl.countDocuments(query);
+          const users = await userColl
+            .find(query)
+            .skip(skip)
+            .limit(limit)
+            .toArray();
+
+          res.send({
+            users,
+            totalPages: Math.ceil(totalUsers / limit),
+          });
+        } catch (error) {
+          console.error("User fetch error:", error);
+          res.status(500).json({ message: "Server error" });
         }
-        const result = await userColl.find(query).toArray();
-        res.send(result);
       }
     );
+
     //user profile get api
     app.get(
       "/user-profile",
@@ -186,7 +204,6 @@ async function run() {
       async (req, res) => {
         try {
           const { membership, email } = req.body;
-          console.log(req.body);
           const result = await userColl.updateOne(
             { email: email },
             { $set: { membership: membership } }
@@ -219,20 +236,99 @@ async function run() {
       verifyFirebaseToken,
       verifyTokenEmail,
       async (req, res) => {
-        const email = req.query.email;
-        const query = {};
-        if (email) {
-          query.userEmail = email;
+        try {
+          const email = req.query.email;
+          const page = parseInt(req.query.page);
+          const limit = parseInt(req.query.limit);
+          const skip = (page - 1) * limit;
+
+          const query = {};
+          if (email) {
+            query.userEmail = email;
+          }
+          const totalPosts = await postColl.countDocuments(query);
+
+          const posts = await postColl
+            .find(query)
+            .sort({ postTime: -1 })
+            .skip(skip)
+            .limit(limit)
+            .toArray();
+
+          // Inject comments into each post
+          for (const post of posts) {
+            const postId = post._id.toString();
+            const postComments = await commentsColl.find({ postId }).toArray();
+            post.postComments = postComments;
+          }
+
+          res.send({
+            posts,
+            totalPages: Math.ceil(totalPosts / limit),
+          });
+        } catch (error) {
+          console.error("Post fetch error:", error);
+          res.status(500).json({ message: "Server error" });
         }
-        const result = await postColl.find(query).toArray();
-        for (const post of result) {
-          const postId = post._id.toString();
-          const postComments = await commentsColl.find({ postId }).toArray();
-          post.postComments = postComments;
-        }
-        res.send(result);
       }
     );
+
+    // get reported comment
+    app.get(
+      "/reported-comments",
+      verifyFirebaseToken,
+      verifyTokenEmail,
+      verifyAdmin,
+      async (req, res) => {
+        try {
+          const page = parseInt(req.query.page);
+          const limit = parseInt(req.query.limit);
+          const skip = (page - 1) * limit;
+
+          const query = { report: { $exists: true, $ne: "" } };
+
+          const total = await commentsColl.countDocuments(query);
+          const reportedComments = await commentsColl
+            .find(query)
+            .skip(skip)
+            .limit(limit)
+            .toArray();
+
+          res.send({
+            totalPages: Math.ceil(total / limit),
+            comments: reportedComments,
+          });
+        } catch (error) {
+          console.error("Pagination error:", error);
+          res.status(500).json({ message: "Server error" });
+        }
+      }
+    );
+    // delete reported comment
+    app.delete("/reported-comment/:id", async (req, res) => {
+      try {
+        const { id } = req.params;
+
+        const comment = await commentsColl.findOne({ _id: new ObjectId(id) });
+
+        // Delete the comment
+        const deleteResult = await commentsColl.deleteOne({
+          _id: new ObjectId(id),
+        });
+
+        if (deleteResult.deletedCount) {
+          // Update the corresponding post: decrement comment count
+          await postColl.updateOne(
+            { _id: new ObjectId(comment.postId) },
+            { $inc: { Comments: -1 } }
+          );
+        }
+        res.send(deleteResult);
+      } catch (error) {
+        console.error("Delete error:", error);
+        res.status(500).json({ message: "Server error" });
+      }
+    });
 
     // single post comments api
     app.get(
@@ -242,18 +338,32 @@ async function run() {
       async (req, res) => {
         try {
           const { postId } = req.params;
-          console.log("Requested postId:", postId);
+          const page = parseInt(req.query.page);
+          const limit = parseInt(req.query.limit);
+          const skip = (page - 1) * limit;
+
+          const query = { postId: postId };
+
+          const totalComments = await commentsColl.countDocuments(query);
+
           const comments = await commentsColl
-            .find({ postId: postId })
+            .find(query)
             .sort({ createdAt: -1 })
+            .skip(skip)
+            .limit(limit)
             .toArray();
-          res.send(comments);
+
+          res.send({
+            comments,
+            totalPages: Math.ceil(totalComments / limit),
+          });
         } catch (error) {
           console.error("SERVER ERROR:", error);
           res.status(500).send({ message: "Server Error" });
         }
       }
     );
+
 
     // comment report post api
     app.post("/report-comment/:commentId", async (req, res) => {
@@ -264,7 +374,7 @@ async function run() {
           { _id: new ObjectId(commentId) },
           { $set: { report: report } }
         );
-        res.send(result)
+        res.send(result);
       } catch (error) {
         console.error("Error reporting comment:", error);
         res.status(500).json({ message: "Server error" });
@@ -352,11 +462,8 @@ async function run() {
         try {
           const commentData = req.body;
 
-          console.log(commentData);
-
           // Insert new comment
           const commentResult = await commentsColl.insertOne(commentData);
-          console.log(commentResult);
           //  Increment comment count in posts collection
           if (commentResult.insertedId) {
             await postColl.updateOne(
@@ -376,7 +483,6 @@ async function run() {
     app.get("/comments/:postId", async (req, res) => {
       try {
         const { postId } = req.params;
-        console.log("postId", postId);
         const comments = await commentsColl
           .find({ postId: postId })
           .sort({ createdAt: -1 })
@@ -429,6 +535,9 @@ async function run() {
         const { id } = req.params;
         const query = { _id: new ObjectId(id) };
         const result = await postColl.deleteOne(query);
+        if (result.deletedCount) {
+          await commentsColl.deleteMany({postId:id})
+        }
         res.send(result);
       }
     );
@@ -467,7 +576,6 @@ async function run() {
       async (req, res) => {
         try {
           const { tag } = req.body;
-          console.log(tag);
           if (!tag || typeof tag !== "string" || tag.trim() === "") {
             return res.status(400).json({ message: "Invalid tag" });
           }
